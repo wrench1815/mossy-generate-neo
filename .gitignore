@@ -2,3 +2,4 @@ __pycache__/
 *.py[cod]
 data/*.sqlite
 data/*.sqlite-*
+data/place.json

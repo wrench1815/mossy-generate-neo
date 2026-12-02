@@ -12,7 +12,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 import gradio as gr
-from gradio.context import get_render_context, set_render_context
+from gradio.context import Context, get_render_context, set_render_context
 
 from modules import scripts
 from modules.ui_components import ToolButton
@@ -20,6 +20,7 @@ from modules.ui_components import ToolButton
 EXTENSION_DIR = Path(__file__).resolve().parents[1]
 SKILL_PATH = EXTENSION_DIR / "skill" / "SKILL.md"
 DB_PATH = EXTENSION_DIR / "data" / "favorites.sqlite"
+PLACE_PATH = EXTENSION_DIR / "data" / "place.json"
 OLLAMA = "http://127.0.0.1:11434"
 CAPTION_RULE = (
     "Caption only. No layout, no boxes, no width or height. "
@@ -241,6 +242,22 @@ def skipped_list():
     return (gr.skip(),) * (6 + PAGE_SIZE * 2)
 
 
+def read_below(path=None):
+    path = Path(path or PLACE_PATH)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return bool(data.get("below")) if isinstance(data, dict) else False
+
+
+def write_below(below, path=None):
+    path = Path(path or PLACE_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"below": bool(below)}), encoding="utf-8")
+    log(f"below={bool(below)}")
+
+
 def ollama_base(url):
     text = (url or "").strip().rstrip("/")
     return text or OLLAMA
@@ -450,103 +467,110 @@ class Script(scripts.Script):
     def _build(self, prompt_component):
         names, value, interactive, error = model_state()
         with gr.Column(elem_id="mossy_generate_neo"):
-            with gr.Row(elem_classes=["mossy-brief-row"]):
-                brief = gr.Textbox(label="Brief", lines=2, elem_id="mossy_brief")
-                with gr.Column(elem_classes=["mossy-brief-actions"], scale=0, min_width=0):
-                    write = gr.Button("Generate", elem_id="mossy_write")
-                    save = gr.Button("Save", elem_id="mossy_save")
-            with gr.Row(elem_classes=["mossy-actions"]):
-                ollama_url = gr.Textbox(
-                    label="Ollama",
-                    value=OLLAMA,
-                    elem_id="mossy_ollama",
-                )
-                model_dropdown = gr.Dropdown(
-                    label="Model",
-                    choices=names,
-                    value=value,
-                    interactive=interactive,
-                    elem_id="mossy_model",
-                )
-                recheck = ToolButton(REFRESH_ICON, elem_id="mossy_recheck", tooltip="Recheck")
-                with gr.Column(elem_classes=["mossy-checks"], scale=0, min_width=0):
-                    keep_alive = gr.Checkbox(label="Keep alive", value=False, elem_id="mossy_keep_alive")
-                    log_toggle = gr.Checkbox(label="Log", value=False, elem_id="mossy_log")
-                temperature = gr.Slider(
-                    label="Temperature",
-                    minimum=0,
-                    maximum=2,
-                    step=0.1,
-                    value=0.7,
-                    elem_id="mossy_temperature",
-                )
-            title = gr.Textbox(visible=False, elem_id="mossy_title")
-            error_box = gr.Textbox(
-                value=error,
-                lines=1,
-                interactive=False,
-                show_label=False,
-                visible=bool(error),
-                elem_id="mossy_error",
-            )
-            total = favorite_count("")
-            page_index, pages = page_span(total, 0)
-            shown = favorite_rows("", page=page_index) if total else []
-            ids = gr.State([favorite_id for favorite_id, _label in shown])
-            page_state = gr.State(page_index)
-            with gr.Accordion("Favorites", open=False):
-                with gr.Row(elem_classes=["mossy-search-row"]):
-                    search = gr.Textbox(
-                        show_label=False,
-                        placeholder="Search",
-                        elem_id="mossy_search",
+            with gr.Accordion("Mossy Generate", open=not read_below(), elem_id="mossy_accordion"):
+                with gr.Row(elem_classes=["mossy-brief-row"]):
+                    brief = gr.Textbox(label="Brief", lines=2, elem_id="mossy_brief")
+                    with gr.Column(elem_classes=["mossy-brief-actions"], scale=0, min_width=0):
+                        write = gr.Button("Generate", elem_id="mossy_write")
+                        save = gr.Button("Save", elem_id="mossy_save")
+                with gr.Row(elem_classes=["mossy-actions"]):
+                    ollama_url = gr.Textbox(
+                        label="Ollama",
+                        value=OLLAMA,
+                        elem_id="mossy_ollama",
                     )
-                    find = gr.Button("Search", elem_id="mossy_find", elem_classes=["mossy-fit"])
-                    clear = gr.Button("Clear", elem_id="mossy_clear", elem_classes=["mossy-fit"])
-                with gr.Row(elem_classes=["mossy-page-row"]):
-                    prev = gr.Button(
-                        "Previous",
-                        variant="secondary",
-                        elem_classes=["mossy-fit"],
-                        interactive=False,
-                        elem_id="mossy_prev",
+                    model_dropdown = gr.Dropdown(
+                        label="Model",
+                        choices=names,
+                        value=value,
+                        interactive=interactive,
+                        elem_id="mossy_model",
                     )
-                    page_label = gr.Markdown(
-                        "" if total == 0 else f"{page_index + 1} / {pages}",
-                        visible=total > 0,
-                        elem_classes=["mossy-page-label"],
-                        elem_id="mossy_page_label",
+                    recheck = ToolButton(REFRESH_ICON, elem_id="mossy_recheck", tooltip="Recheck")
+                    with gr.Column(elem_classes=["mossy-checks"], scale=0, min_width=0):
+                        keep_alive = gr.Checkbox(label="Keep alive", value=False, elem_id="mossy_keep_alive")
+                        log_toggle = gr.Checkbox(label="Log", value=False, elem_id="mossy_log")
+                        below = gr.Checkbox(label="Below", value=read_below(), elem_id="mossy_below")
+                        below.do_not_save_to_config = True
+                    temperature = gr.Slider(
+                        label="Temperature",
+                        minimum=0,
+                        maximum=2,
+                        step=0.1,
+                        value=0.7,
+                        elem_id="mossy_temperature",
                     )
-                    next_page = gr.Button(
-                        "Next",
-                        variant="secondary",
-                        elem_classes=["mossy-fit"],
-                        interactive=pages > 1,
-                        elem_id="mossy_next",
-                    )
-                empty = gr.Markdown(
-                    empty_note("", total),
-                    visible=total == 0,
-                    elem_id="mossy_empty",
+                title = gr.Textbox(visible=False, elem_id="mossy_title")
+                error_box = gr.Textbox(
+                    value=error,
+                    lines=1,
+                    interactive=False,
+                    show_label=False,
+                    visible=bool(error),
+                    elem_id="mossy_error",
                 )
-                card_rows = []
-                cards = []
-                deletes = []
-                with gr.Column(elem_classes=["mossy-card-list"]):
-                    for index in range(PAGE_SIZE):
-                        visible = index < len(shown)
-                        with gr.Row(visible=visible, elem_classes=["mossy-card-row"]) as card_row:
-                            cards.append(
-                                gr.Button(
-                                    shown[index][1] if visible else "",
-                                    elem_classes=["mossy-card"],
+                total = favorite_count("")
+                page_index, pages = page_span(total, 0)
+                shown = favorite_rows("", page=page_index) if total else []
+                ids = gr.State([favorite_id for favorite_id, _label in shown])
+                page_state = gr.State(page_index)
+                with gr.Accordion("Favorites", open=False):
+                    with gr.Row(elem_classes=["mossy-search-row"]):
+                        search = gr.Textbox(
+                            show_label=False,
+                            placeholder="Search",
+                            elem_id="mossy_search",
+                        )
+                        find = gr.Button("Search", elem_id="mossy_find", elem_classes=["mossy-fit"])
+                        clear = gr.Button("Clear", elem_id="mossy_clear", elem_classes=["mossy-fit"])
+                    with gr.Row(elem_classes=["mossy-page-row"]):
+                        prev = gr.Button(
+                            "Previous",
+                            variant="secondary",
+                            elem_classes=["mossy-fit"],
+                            interactive=False,
+                            elem_id="mossy_prev",
+                        )
+                        page_label = gr.Markdown(
+                            "" if total == 0 else f"{page_index + 1} / {pages}",
+                            visible=total > 0,
+                            elem_classes=["mossy-page-label"],
+                            elem_id="mossy_page_label",
+                        )
+                        next_page = gr.Button(
+                            "Next",
+                            variant="secondary",
+                            elem_classes=["mossy-fit"],
+                            interactive=pages > 1,
+                            elem_id="mossy_next",
+                        )
+                    empty = gr.Markdown(
+                        empty_note("", total),
+                        visible=total == 0,
+                        elem_id="mossy_empty",
+                    )
+                    card_rows = []
+                    cards = []
+                    deletes = []
+                    with gr.Column(elem_classes=["mossy-card-list"]):
+                        for index in range(PAGE_SIZE):
+                            visible = index < len(shown)
+                            with gr.Row(visible=visible, elem_classes=["mossy-card-row"]) as card_row:
+                                cards.append(
+                                    gr.Button(
+                                        shown[index][1] if visible else "",
+                                        elem_classes=["mossy-card"],
+                                    )
                                 )
-                            )
-                            deletes.append(ToolButton(DELETE_ICON, tooltip="Delete favorite"))
-                        card_rows.append(card_row)
+                                deletes.append(ToolButton(DELETE_ICON, tooltip="Delete favorite"))
+                            card_rows.append(card_row)
 
         list_outputs = [ids, page_state, page_label, prev, next_page, empty, *card_rows, *cards]
         log_toggle.change(set_log, inputs=[log_toggle])
+        below.change(write_below, inputs=[below])
+        # A new page is built from the value at startup, so read the file again on each load.
+        if Context.root_block is not None:
+            Context.root_block.load(read_below, outputs=[below], show_progress="hidden")
         recheck.click(load_models, inputs=[ollama_url], outputs=[model_dropdown, error_box])
         write.click(
             lambda: gr.update(interactive=False),
@@ -600,6 +624,8 @@ def _self_check():
     assert ollama_base("  ") == OLLAMA
     import tempfile
 
+    assert read_below(Path(tempfile.gettempdir()) / "mossy-place-missing.json") is False
+
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "favorites.sqlite"
         moment = datetime(2026, 11, 23, 16, 30, 0)
@@ -639,6 +665,12 @@ def _self_check():
         assert empty_note("tea", 0) == "No matches"
         assert page_span(0, 3) == (0, 0)
         assert page_span(PAGE_SIZE + 1, 9) == (1, 2)
+        place = Path(directory) / "place.json"
+        assert read_below(place) is False
+        write_below(True, place)
+        assert read_below(place) is True
+        write_below(False, place)
+        assert read_below(place) is False
     print("mossy self-check ok")
 
 

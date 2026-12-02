@@ -136,7 +136,8 @@
 }
 
 #mossy_keep_alive,
-#mossy_log {
+#mossy_log,
+#mossy_below {
     width: auto;
     flex: 0 0 auto;
     margin: 0 !important;
@@ -207,6 +208,11 @@
 #mossy_generate_neo .mossy-card-row > .block:has(button.tool),
 #mossy_generate_neo .mossy-card-row > .form:has(button.tool) {
     flex: 0 0 auto;
+}
+
+#txt2img_script_container > #mossy_generate_neo {
+    flex: 1 1 100%;
+    width: 100%;
 }
 
 #mossy_generate_neo button.mossy-card {
