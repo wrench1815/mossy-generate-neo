@@ -1,5 +1,7 @@
-"""Brief box under the txt2img positive prompt. Writes a caption and stores favorites."""
+"""Brief box under the txt2img positive prompt. Sends a system prompt and brief to Ollama and stores favorites."""
 
+import base64
+import io
 import json
 import re
 import sqlite3
@@ -8,29 +10,21 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 import gradio as gr
 from gradio.context import Context, get_render_context, set_render_context
+from PIL import Image as PILImage
 
 from modules import scripts
 from modules.ui_components import ToolButton
 
 EXTENSION_DIR = Path(__file__).resolve().parents[1]
-SKILL_PATH = EXTENSION_DIR / "skill" / "SKILL.md"
 DB_PATH = EXTENSION_DIR / "data" / "favorites.sqlite"
 PLACE_PATH = EXTENSION_DIR / "data" / "place.json"
+PRESETS_PATH = EXTENSION_DIR / "presets.json"
 OLLAMA = "http://127.0.0.1:11434"
-CAPTION_RULE = (
-    "Caption only. No layout, no boxes, no width or height. "
-    "The caption is the MOSS-Image positive prompt, in the order above. "
-    "Explain every fact the brief gives, and add the relevant context around that fact. "
-    "If the brief has no lighting, add lighting that reveals those facts. "
-    "Do not replace a provided fact with a different one. "
-    "A grammar-only rewrite of the brief is wrong. "
-    'Output exactly {"caption":"...","title":"..."} and nothing else. The title is a few words.'
-)
+CONTEXT = 4096
 REFRESH_ICON = "\U0001f504"
 DELETE_ICON = "\U0001f5d1\ufe0f"
 PAGE_SIZE = 20
@@ -54,14 +48,6 @@ def set_log(enabled):
 
 _log_enabled = False
 
-_spec = spec_from_file_location(
-    "mossy_compile_prompt",
-    EXTENSION_DIR / "skill" / "scripts" / "compile_prompt.py",
-)
-_compile = module_from_spec(_spec)
-_spec.loader.exec_module(_compile)
-compile_prompt = _compile.compile_prompt
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS favorites (
     id TEXT PRIMARY KEY,
@@ -82,6 +68,11 @@ CREATE TRIGGER IF NOT EXISTS favorites_ad AFTER DELETE ON favorites BEGIN
     INSERT INTO favorites_fts(favorites_fts, rowid, title, prompt)
     VALUES ('delete', old.rowid, old.title, old.prompt);
 END;
+CREATE TABLE IF NOT EXISTS system_prompts (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL
+);
 """
 
 
@@ -113,14 +104,16 @@ def fts_match(text):
     return " ".join('"' + word.replace('"', '""') + '"*' for word in words)
 
 
-def allocate_id(conn, moment):
+def allocate_id(conn, moment, table="favorites"):
+    if table not in ("favorites", "system_prompts"):
+        raise ValueError(table)
     base = moment.strftime("%Y%m%d-%H%M%S")
-    favorite_id = base
+    row_id = base
     suffix = 2
-    while conn.execute("SELECT 1 FROM favorites WHERE id = ?", (favorite_id,)).fetchone():
-        favorite_id = f"{base}-{suffix}"
+    while conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (row_id,)).fetchone():
+        row_id = f"{base}-{suffix}"
         suffix += 1
-    return favorite_id
+    return row_id
 
 
 def insert_favorite(title, prompt, path=None, moment=None):
@@ -242,20 +235,209 @@ def skipped_list():
     return (gr.skip(),) * (6 + PAGE_SIZE * 2)
 
 
-def read_below(path=None):
+def read_place(path=None):
     path = Path(path or PLACE_PATH)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return False
-    return bool(data.get("below")) if isinstance(data, dict) else False
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_place(data, path=None):
+    path = Path(path or PLACE_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def read_below(path=None):
+    return bool(read_place(path).get("below"))
 
 
 def write_below(below, path=None):
-    path = Path(path or PLACE_PATH)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"below": bool(below)}), encoding="utf-8")
+    data = read_place(path)
+    data["below"] = bool(below)
+    write_place(data, path)
     log(f"below={bool(below)}")
+
+
+def read_prompt_id(path=None):
+    value = read_place(path).get("prompt")
+    return value if isinstance(value, str) and value else None
+
+
+def write_prompt_id(prompt_id, path=None):
+    data = read_place(path)
+    if prompt_id:
+        data["prompt"] = prompt_id
+    else:
+        data.pop("prompt", None)
+    write_place(data, path)
+    log(f"prompt={prompt_id}")
+
+
+def preset_prompts(path=None):
+    path = Path(path or PRESETS_PATH)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("Preset file must be a list")
+    prompts = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("Preset file must be a list of objects")
+        prompt_id = str(item.get("id") or "").strip()
+        title = str(item.get("title") or "").strip()
+        body = item.get("body")
+        if not prompt_id or not title or not isinstance(body, str) or not body.strip():
+            raise ValueError("Preset id, title, and body must be nonempty")
+        prompts.append((prompt_id, title, body))
+    return prompts
+
+
+def load_default_prompts(path=None, presets_path=None):
+    with database(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for prompt_id, title, body in preset_prompts(presets_path):
+            conn.execute(
+                """
+                INSERT INTO system_prompts (id, title, body) VALUES (?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                (prompt_id, title, body),
+            )
+
+
+def list_system_prompts(path=None):
+    with database(path) as conn:
+        return conn.execute(
+            "SELECT id, title, body FROM system_prompts ORDER BY title COLLATE NOCASE, id"
+        ).fetchall()
+
+
+def system_prompt_row(prompt_id, path=None):
+    if not prompt_id:
+        return None
+    with database(path) as conn:
+        return conn.execute(
+            "SELECT title, body FROM system_prompts WHERE id = ?",
+            (str(prompt_id),),
+        ).fetchone()
+
+
+def save_system_prompt(prompt_id, title, body, path=None, moment=None):
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("System prompt title is empty")
+    if not (body or "").strip():
+        raise ValueError("System prompt is empty")
+    with database(path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if prompt_id and conn.execute(
+            "SELECT 1 FROM system_prompts WHERE id = ?",
+            (str(prompt_id),),
+        ).fetchone():
+            conn.execute(
+                "UPDATE system_prompts SET title = ?, body = ? WHERE id = ?",
+                (title, body, str(prompt_id)),
+            )
+            return str(prompt_id)
+        new_id = allocate_id(conn, moment or datetime.now(), "system_prompts")
+        conn.execute(
+            "INSERT INTO system_prompts (id, title, body) VALUES (?, ?, ?)",
+            (new_id, title, body),
+        )
+        return new_id
+
+
+def delete_system_prompt(prompt_id, path=None):
+    with database(path) as conn:
+        conn.execute("DELETE FROM system_prompts WHERE id = ?", (str(prompt_id),))
+
+
+def choose_prompt_id(saved_id, ids):
+    ids = list(ids)
+    if saved_id in ids:
+        return saved_id
+    return ids[0] if ids else None
+
+
+def active_prompt(path=None, place=None):
+    rows = list_system_prompts(path)
+    chosen = choose_prompt_id(read_prompt_id(place), [row[0] for row in rows])
+    for prompt_id, title, body in rows:
+        if prompt_id == chosen:
+            return prompt_id, title, body
+    return None, "", ""
+
+
+def system_prompt_count(path=None):
+    with database(path) as conn:
+        return conn.execute("SELECT COUNT(*) FROM system_prompts").fetchone()[0]
+
+
+def system_prompt_rows(page=0, path=None):
+    page = max(0, int(page))
+    offset = page * PAGE_SIZE
+    with database(path) as conn:
+        found = conn.execute(
+            """
+            SELECT id, title FROM system_prompts
+            ORDER BY title COLLATE NOCASE, id
+            LIMIT ? OFFSET ?
+            """,
+            (PAGE_SIZE, offset),
+        ).fetchall()
+    rows = [(prompt_id, title) for prompt_id, title in found]
+    return rows
+
+
+def prompt_page_of(prompt_id, path=None):
+    ids = [row[0] for row in list_system_prompts(path)]
+    if prompt_id not in ids:
+        return 0
+    return ids.index(prompt_id) // PAGE_SIZE
+
+
+def prompt_card_update(label, selected):
+    classes = ["mossy-card", "mossy-card-on"] if selected else ["mossy-card"]
+    return gr.update(value=label, elem_classes=classes)
+
+
+def prompt_slot_values(page=0, path=None, selected=None):
+    total = system_prompt_count(path)
+    page, pages = page_span(total, page)
+    shown = system_prompt_rows(page, path) if total else []
+    ids = [prompt_id for prompt_id, _label in shown]
+    row_updates = []
+    card_updates = []
+    for index in range(PAGE_SIZE):
+        if index < len(shown):
+            row_updates.append(gr.update(visible=True))
+            card_updates.append(prompt_card_update(shown[index][1], shown[index][0] == selected))
+        else:
+            row_updates.append(gr.update(visible=False))
+            card_updates.append(prompt_card_update("", False))
+    note = "" if total else "No system prompts"
+    return (
+        ids,
+        page,
+        gr.update(value="" if total == 0 else f"{page + 1} / {pages}", visible=total > 0),
+        gr.update(interactive=page > 0),
+        gr.update(interactive=pages > 0 and page < pages - 1),
+        gr.update(value=note, visible=total == 0),
+        *row_updates,
+        *card_updates,
+    )
+
+
+def context_size(value):
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        size = 0
+    if size < 1:
+        raise ValueError("Context length must be a whole number")
+    return size
 
 
 def ollama_base(url):
@@ -296,39 +478,54 @@ def strip_think(text):
     return re.sub(r"<think>.*", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
 
 
-def parse_caption(text):
+def reply_text(text):
     text = strip_think(text).strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text).strip()
-    start = text.find("{")
-    if start < 0:
-        raise ValueError("Model did not return a JSON object")
-    try:
-        draft, _ = json.JSONDecoder().raw_decode(text, start)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"Model did not return a JSON object: {error}") from error
-    if not isinstance(draft, dict) or set(draft) != {"caption", "title"}:
-        raise ValueError("Model JSON must contain only caption and title")
-    title = draft["title"]
-    if not isinstance(title, str) or not title.strip():
-        raise ValueError("Model JSON title must be nonempty text")
-    return compile_prompt({"caption": draft["caption"]}), title.strip()
+    if not text:
+        raise RuntimeError("Ollama returned an empty message")
+    return text
 
 
-def ollama_chat(model, brief, temperature, keep_alive, url):
+def ready_image(use_image, image):
+    if use_image and isinstance(image, PILImage.Image):
+        return image
+    return None
+
+
+def image_b64(image):
+    if not isinstance(image, PILImage.Image):
+        return None
+    image = image.convert("RGB")
+    image.thumbnail((1024, 1024))  # shortcut: long side 1024 JPEG, raise if vision detail is too soft
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=85)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def user_message(brief, image):
+    message = {"role": "user", "content": brief or ""}
+    encoded = image_b64(image)
+    if encoded:
+        message["images"] = [encoded]
+    return message
+
+
+def chat_messages(system, brief, image):
+    return [
+        {"role": "system", "content": system},
+        user_message(brief, image),
+    ]
+
+
+def ollama_chat(model, system, brief, image, temperature, context, keep_alive, url):
     base = ollama_base(url)
-    skill = SKILL_PATH.read_text(encoding="utf-8").rstrip()
     payload = {
         "model": model,
         "think": False,
         "stream": False,
-        "messages": [
-            {"role": "system", "content": skill + "\n" + CAPTION_RULE},
-            {"role": "user", "content": brief or ""},
-        ],
+        "messages": chat_messages(system, brief, image),
         "options": {
             "temperature": float(temperature),
-            "num_ctx": 8192,
+            "num_ctx": context,
             "num_predict": 2048,
         },
     }
@@ -357,21 +554,118 @@ def ollama_chat(model, brief, temperature, keep_alive, url):
     return content
 
 
-def write_prompt(brief, model, keep_alive, temperature, url):
+def write_prompt(brief, model, keep_alive, temperature, context, url, use_image, image, system, system_title):
+    image = ready_image(use_image, image)
+    if not (system or "").strip():
+        log("write skipped: system prompt is empty")
+        return gr.skip(), gr.skip(), error_update("System prompt is empty")
     if not model:
         log("write skipped: no model selected")
         return gr.skip(), gr.skip(), error_update("No model selected")
-    base = ollama_base(url)
-    log(f"write url={base} model={model} temperature={temperature} keep_alive={bool(keep_alive)} brief={brief!r}")
     try:
-        raw = ollama_chat(model, brief, temperature, keep_alive, base)
+        context = context_size(context)
+    except ValueError as error:
+        log(f"write skipped: {error}")
+        return gr.skip(), gr.skip(), error_update(str(error))
+    base = ollama_base(url)
+    log(
+        f"write url={base} model={model} temperature={temperature} context={context} "
+        f"keep_alive={bool(keep_alive)} system={system_title!r} image={image is not None} brief={brief!r}"
+    )
+    try:
+        raw = ollama_chat(model, system, brief, image, temperature, context, keep_alive, base)
         log("model output:\n" + raw)
-        caption, title = parse_caption(raw)
+        prompt = reply_text(raw)
     except Exception as error:
         log_exc(f"write failed: {error}")
         return gr.skip(), gr.skip(), error_update(str(error))
-    log(f"write ok title={title!r}")
-    return caption, title, error_update("")
+    log("write ok")
+    return prompt, "", error_update("")
+
+
+def restore_system_prompt():
+    chosen, title, body = active_prompt()
+    page = prompt_page_of(chosen) if chosen else 0
+    return (*prompt_slot_values(page, selected=chosen), title, body, chosen)
+
+
+def select_system_prompt(prompt_id):
+    if not prompt_id:
+        return gr.skip(), gr.skip(), None, gr.skip()
+    row = system_prompt_row(prompt_id)
+    if row is None:
+        log(f"system prompt missing: {prompt_id}")
+        chosen, title, body = active_prompt()
+        if chosen:
+            write_prompt_id(chosen)
+        return title, body, chosen, error_update("System prompt is missing")
+    write_prompt_id(prompt_id)
+    log(f"system prompt {prompt_id}")
+    return row[0], row[1], prompt_id, error_update("")
+
+
+def new_system_prompt(page):
+    log("system prompt new")
+    return (*prompt_slot_values(page, selected=None), "", "", None)
+
+
+def save_system_prompt_ui(prompt_id, title, body):
+    try:
+        saved = save_system_prompt(prompt_id, title, body)
+    except Exception as error:
+        log_exc(f"system prompt save failed: {error}")
+        return (error_update(str(error)), *skipped_list(), gr.skip(), gr.skip(), gr.skip())
+    write_prompt_id(saved)
+    row = system_prompt_row(saved)
+    log(f"system prompt saved {saved} title={row[0]!r}")
+    return (
+        error_update(f"Saved {saved}"),
+        *prompt_slot_values(prompt_page_of(saved), selected=saved),
+        row[0],
+        row[1],
+        saved,
+    )
+
+
+def delete_selected_prompt(prompt_id, page):
+    if not prompt_id:
+        log("system prompt delete skipped: none selected")
+        return (error_update("No system prompt selected"), *skipped_list(), gr.skip(), gr.skip(), gr.skip())
+    try:
+        delete_system_prompt(prompt_id)
+    except Exception as error:
+        log_exc(f"system prompt delete failed: {error}")
+        return (error_update(str(error)), *skipped_list(), gr.skip(), gr.skip(), gr.skip())
+    log(f"system prompt deleted {prompt_id}")
+    if read_prompt_id() == prompt_id:
+        write_prompt_id(None)
+    chosen, title, body = active_prompt()
+    if chosen:
+        write_prompt_id(chosen)
+    return (error_update("Deleted"), *prompt_slot_values(page, selected=chosen), title, body, chosen)
+
+
+def use_prompt_at(index, id_list, page):
+    prompt_id = id_list[index] if id_list and index < len(id_list) else None
+    if not prompt_id:
+        log(f"system prompt missing: slot {index}")
+        return (gr.skip(), *skipped_list(), gr.skip(), gr.skip(), gr.skip())
+    title, body, chosen, error = select_system_prompt(prompt_id)
+    return (error, *prompt_slot_values(page, selected=chosen), title, body, chosen)
+
+
+def load_defaults_ui():
+    try:
+        load_default_prompts()
+    except Exception as error:
+        log_exc(f"system prompt load failed: {error}")
+        return (error_update(str(error)), *skipped_list(), gr.skip(), gr.skip(), gr.skip())
+    chosen, title, body = active_prompt()
+    if chosen:
+        write_prompt_id(chosen)
+    log(f"default prompts loaded selected={chosen}")
+    page = prompt_page_of(chosen) if chosen else 0
+    return (error_update(""), *prompt_slot_values(page, selected=chosen), title, body, chosen)
 
 
 def save_favorite(title, prompt, search):
@@ -473,6 +767,21 @@ class Script(scripts.Script):
                     with gr.Column(elem_classes=["mossy-brief-actions"], scale=0, min_width=0):
                         write = gr.Button("Generate", elem_id="mossy_write")
                         save = gr.Button("Save", elem_id="mossy_save")
+                with gr.Row(visible=False, elem_classes=["mossy-image-row"]) as image_row:
+                    image = gr.Image(
+                        show_label=False,
+                        sources="upload",
+                        type="pil",
+                        image_mode="RGB",
+                        height=240,
+                        width=240,
+                        show_download_button=False,
+                        show_share_button=False,
+                        elem_id="mossy_image",
+                        elem_classes=["mossy-image"],
+                    )
+                    image.do_not_save_to_config = True
+                    gr.Button("Paste", elem_id="mossy_paste", elem_classes=["mossy-fit"], scale=0, min_width=0)
                 with gr.Row(elem_classes=["mossy-actions"]):
                     ollama_url = gr.Textbox(
                         label="Ollama",
@@ -487,11 +796,6 @@ class Script(scripts.Script):
                         elem_id="mossy_model",
                     )
                     recheck = ToolButton(REFRESH_ICON, elem_id="mossy_recheck", tooltip="Recheck")
-                    with gr.Column(elem_classes=["mossy-checks"], scale=0, min_width=0):
-                        keep_alive = gr.Checkbox(label="Keep alive", value=False, elem_id="mossy_keep_alive")
-                        log_toggle = gr.Checkbox(label="Log", value=False, elem_id="mossy_log")
-                        below = gr.Checkbox(label="Below", value=read_below(), elem_id="mossy_below")
-                        below.do_not_save_to_config = True
                     temperature = gr.Slider(
                         label="Temperature",
                         minimum=0,
@@ -500,6 +804,83 @@ class Script(scripts.Script):
                         value=0.7,
                         elem_id="mossy_temperature",
                     )
+                    context = gr.Number(
+                        label="Context",
+                        value=CONTEXT,
+                        minimum=1,
+                        precision=0,
+                        elem_id="mossy_context",
+                    )
+                    with gr.Row(elem_classes=["mossy-checks"]):
+                        show_image = gr.Checkbox(label="Image", value=False, elem_id="mossy_show_image")
+                        show_image.do_not_save_to_config = True
+                        keep_alive = gr.Checkbox(label="Keep alive", value=False, elem_id="mossy_keep_alive")
+                        log_toggle = gr.Checkbox(label="Log", value=False, elem_id="mossy_log")
+                        below = gr.Checkbox(label="Below", value=read_below(), elem_id="mossy_below")
+                        below.do_not_save_to_config = True
+                chosen, chosen_title, chosen_body = active_prompt()
+                prompt_total = system_prompt_count()
+                prompt_page_index = prompt_page_of(chosen) if chosen else 0
+                prompt_page_index, prompt_pages = page_span(prompt_total, prompt_page_index)
+                prompt_shown = system_prompt_rows(prompt_page_index) if prompt_total else []
+                with gr.Accordion("System prompt", open=False, elem_id="mossy_system"):
+                    with gr.Row(elem_classes=["mossy-prompt-row"]):
+                        prompt_new = gr.Button("New", variant="secondary", elem_id="mossy_prompt_new", elem_classes=["mossy-fit", "mossy-new"])
+                        prompt_save = gr.Button("Save", variant="primary", elem_id="mossy_prompt_save", elem_classes=["mossy-fit", "mossy-save"])
+                        prompt_delete = gr.Button("Delete", elem_id="mossy_prompt_delete", elem_classes=["mossy-fit", "mossy-delete"])
+                        prompt_load = gr.Button("Load defaults", variant="secondary", elem_id="mossy_prompt_load", elem_classes=["mossy-fit", "mossy-load"])
+                    with gr.Row(elem_classes=["mossy-page-row"]):
+                        prompt_prev = gr.Button(
+                            "Previous",
+                            variant="secondary",
+                            elem_classes=["mossy-fit"],
+                            interactive=prompt_page_index > 0,
+                            elem_id="mossy_prompt_prev",
+                        )
+                        prompt_label = gr.Markdown(
+                            "" if prompt_total == 0 else f"{prompt_page_index + 1} / {prompt_pages}",
+                            visible=prompt_total > 0,
+                            elem_classes=["mossy-page-label"],
+                            elem_id="mossy_prompt_page",
+                        )
+                        prompt_next = gr.Button(
+                            "Next",
+                            variant="secondary",
+                            elem_classes=["mossy-fit"],
+                            interactive=prompt_pages > 1 and prompt_page_index < prompt_pages - 1,
+                            elem_id="mossy_prompt_next",
+                        )
+                    prompt_empty = gr.Markdown(
+                        "" if prompt_total else "No system prompts",
+                        visible=prompt_total == 0,
+                        elem_id="mossy_prompt_empty",
+                    )
+                    prompt_card_rows = []
+                    prompt_cards = []
+                    with gr.Column(elem_classes=["mossy-prompt-cards"]):
+                        for index in range(PAGE_SIZE):
+                            visible = index < len(prompt_shown)
+                            with gr.Row(visible=visible, elem_classes=["mossy-card-row"]) as prompt_card_row:
+                                marked = visible and prompt_shown[index][0] == chosen
+                                prompt_cards.append(
+                                    gr.Button(
+                                        prompt_shown[index][1] if visible else "",
+                                        elem_classes=["mossy-card", "mossy-card-on"] if marked else ["mossy-card"],
+                                    )
+                                )
+                            prompt_card_rows.append(prompt_card_row)
+                    prompt_title = gr.Textbox(label="Title", value=chosen_title, elem_id="mossy_prompt_title")
+                    prompt_body = gr.Textbox(
+                        label="System prompt",
+                        value=chosen_body,
+                        lines=8,
+                        elem_id="mossy_prompt_body",
+                    )
+                    prompt_title.do_not_save_to_config = True
+                    prompt_body.do_not_save_to_config = True
+                prompt_ids = gr.State([prompt_id for prompt_id, _label in prompt_shown])
+                prompt_page = gr.State(prompt_page_index)
+                prompt_id_state = gr.State(chosen)
                 title = gr.Textbox(visible=False, elem_id="mossy_title")
                 error_box = gr.Textbox(
                     value=error,
@@ -569,15 +950,71 @@ class Script(scripts.Script):
         log_toggle.change(set_log, inputs=[log_toggle])
         below.change(write_below, inputs=[below])
         # A new page is built from the value at startup, so read the file again on each load.
+        prompt_list_outputs = [
+            prompt_ids,
+            prompt_page,
+            prompt_label,
+            prompt_prev,
+            prompt_next,
+            prompt_empty,
+            *prompt_card_rows,
+            *prompt_cards,
+        ]
+        prompt_editor_outputs = [prompt_title, prompt_body, prompt_id_state]
         if Context.root_block is not None:
             Context.root_block.load(read_below, outputs=[below], show_progress="hidden")
+            Context.root_block.load(
+                restore_system_prompt,
+                outputs=[*prompt_list_outputs, *prompt_editor_outputs],
+                show_progress="hidden",
+            )
+        show_image.change(
+            lambda shown: gr.update(visible=bool(shown)),
+            inputs=[show_image],
+            outputs=[image_row],
+        )
         recheck.click(load_models, inputs=[ollama_url], outputs=[model_dropdown, error_box])
+        prompt_new.click(
+            new_system_prompt,
+            inputs=[prompt_page],
+            outputs=[*prompt_list_outputs, *prompt_editor_outputs],
+        )
+        prompt_save.click(
+            save_system_prompt_ui,
+            inputs=[prompt_id_state, prompt_title, prompt_body],
+            outputs=[error_box, *prompt_list_outputs, *prompt_editor_outputs],
+        )
+        prompt_delete.click(
+            delete_selected_prompt,
+            inputs=[prompt_id_state, prompt_page],
+            outputs=[error_box, *prompt_list_outputs, *prompt_editor_outputs],
+        )
+        prompt_load.click(
+            load_defaults_ui,
+            outputs=[error_box, *prompt_list_outputs, *prompt_editor_outputs],
+        )
+        prompt_prev.click(
+            lambda current, selected: prompt_slot_values(current - 1, selected=selected),
+            inputs=[prompt_page, prompt_id_state],
+            outputs=prompt_list_outputs,
+        )
+        prompt_next.click(
+            lambda current, selected: prompt_slot_values(current + 1, selected=selected),
+            inputs=[prompt_page, prompt_id_state],
+            outputs=prompt_list_outputs,
+        )
+        for index in range(PAGE_SIZE):
+            prompt_cards[index].click(
+                lambda id_list, page, index=index: use_prompt_at(index, id_list, page),
+                inputs=[prompt_ids, prompt_page],
+                outputs=[error_box, *prompt_list_outputs, *prompt_editor_outputs],
+            )
         write.click(
             lambda: gr.update(interactive=False),
             outputs=[write],
         ).then(
             write_prompt,
-            inputs=[brief, model_dropdown, keep_alive, temperature, ollama_url],
+            inputs=[brief, model_dropdown, keep_alive, temperature, context, ollama_url, show_image, image, prompt_body, prompt_title],
             outputs=[prompt_component, title, error_box],
         ).then(
             lambda: gr.update(interactive=True),
@@ -615,13 +1052,38 @@ class Script(scripts.Script):
 
 
 def _self_check():
-    assert compile_prompt({"caption": "A red teapot."}) == "A red teapot."
-    caption, title = parse_caption('{"caption":"A red teapot.","title":" red teapot "}\nextra')
-    assert caption == "A red teapot."
-    assert title == "red teapot"
+    assert reply_text("<think>secret</think>a plain line") == "a plain line"
+    assert reply_text('{"caption":"A red teapot.","title":"red teapot"}').startswith("{")
+    messages = chat_messages("CUSTOM", "brief", None)
+    assert messages[0] == {"role": "system", "content": "CUSTOM"}
+    assert "images" not in messages[1]
+    tiny = PILImage.new("RGB", (2000, 10), (1, 2, 3))
+    assert ready_image(False, tiny) is None
+    assert ready_image(True, None) is None
+    assert ready_image(True, tiny) is tiny
+    assert "images" not in user_message("brief", ready_image(False, tiny))
+    assert "images" not in user_message("brief", ready_image(True, None))
+    attached = user_message("", tiny)
+    assert attached["content"] == ""
+    assert len(attached["images"]) == 1
+    opened = PILImage.open(io.BytesIO(base64.b64decode(attached["images"][0])))
+    assert opened.format == "JPEG"
+    assert opened.size == (1024, 5)
+    assert choose_prompt_id("missing", ["image", "caption"]) == "image"
+    assert choose_prompt_id("image", ["image", "caption"]) == "image"
+    assert choose_prompt_id(None, ["image"]) == "image"
+    assert choose_prompt_id(None, []) is None
     assert fts_match('tea "pot') == '"tea"* "pot"*'
     assert ollama_base(" http://127.0.0.1:9/ ") == "http://127.0.0.1:9"
     assert ollama_base("  ") == OLLAMA
+    assert context_size(4096) == 4096
+    assert context_size(" 512 ") == 512
+    try:
+        context_size(0)
+    except ValueError as error:
+        assert str(error) == "Context length must be a whole number"
+    else:
+        raise AssertionError("context")
     import tempfile
 
     assert read_below(Path(tempfile.gettempdir()) / "mossy-place-missing.json") is False
@@ -667,10 +1129,80 @@ def _self_check():
         assert page_span(PAGE_SIZE + 1, 9) == (1, 2)
         place = Path(directory) / "place.json"
         assert read_below(place) is False
+        assert read_prompt_id(place) is None
+        write_prompt_id("caption", place)
         write_below(True, place)
         assert read_below(place) is True
+        assert read_prompt_id(place) == "caption"
         write_below(False, place)
         assert read_below(place) is False
+        assert read_prompt_id(place) == "caption"
+        write_prompt_id(None, place)
+        assert read_prompt_id(place) is None
+        assert read_below(place) is False
+    shipped = {prompt_id: title for prompt_id, title, _body in preset_prompts()}
+    assert shipped == {
+        "image-2-moss": "Image 2 Moss",
+        "txt-to-moss": "txt to moss prompt",
+        "random-moss": "random moss",
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "favorites.sqlite"
+        place = Path(directory) / "place.json"
+        presets = Path(directory) / "presets.json"
+        presets.write_text(
+            json.dumps(
+                [
+                    {"id": "caption", "title": "Caption", "body": "caption body"},
+                    {"id": "image", "title": "Image", "body": "image body"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        assert system_prompt_count(path) == 0
+        assert system_prompt_rows(0, path) == []
+        load_default_prompts(path, presets)
+        load_default_prompts(path, presets)
+        assert [row[0] for row in list_system_prompts(path)] == ["caption", "image"]
+        assert system_prompt_rows(0, path)[0][1] == "Caption"
+        assert prompt_page_of("image", path) == 0
+        assert system_prompt_row("caption", path) == ("Caption", "caption body")
+        assert system_prompt_row("image", path) == ("Image", "image body")
+        save_system_prompt("caption", "Edited", "edited body", path)
+        load_default_prompts(path, presets)
+        assert system_prompt_row("caption", path) == ("Edited", "edited body")
+        write_prompt_id("gone", place)
+        assert active_prompt(path, place)[0] == "caption"
+        write_prompt_id("image", place)
+        assert active_prompt(path, place)[:2] == ("image", "Image")
+        delete_system_prompt("caption", path)
+        assert system_prompt_row("caption", path) is None
+        assert [row[0] for row in list_system_prompts(path)] == ["image"]
+        load_default_prompts(path, presets)
+        assert system_prompt_row("caption", path)[1] == "caption body"
+        made = save_system_prompt(None, "Custom", "hello", path, datetime(2026, 11, 23, 16, 30, 0))
+        assert made == "20261123-163000"
+        assert system_prompt_row(made, path) == ("Custom", "hello")
+        assert save_system_prompt(made, "Renamed", "hello!", path) == made
+        assert system_prompt_row(made, path) == ("Renamed", "hello!")
+        for n in range(PAGE_SIZE):
+            save_system_prompt(None, f"Z{n:02d}", "z", path, datetime(2026, 1, 1, 0, 0, n))
+        last = list_system_prompts(path)[-1][0]
+        assert prompt_page_of(last, path) == 1
+        marked = prompt_slot_values(0, path, selected="caption")
+        assert marked[6 + PAGE_SIZE]["elem_classes"] == ["mossy-card", "mossy-card-on"]
+        assert marked[7 + PAGE_SIZE]["elem_classes"] == ["mossy-card"]
+        assert len(system_prompt_rows(1, path)) == system_prompt_count(path) - PAGE_SIZE
+        for title, body, message in (
+            ("  ", "x", "System prompt title is empty"),
+            ("T", "  ", "System prompt is empty"),
+        ):
+            try:
+                save_system_prompt(None, title, body, path)
+            except ValueError as error:
+                assert str(error) == message
+            else:
+                raise AssertionError(message)
     print("mossy self-check ok")
 
 

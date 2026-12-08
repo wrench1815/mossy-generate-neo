@@ -4,7 +4,30 @@
     gap: 6px;
 }
 
-#mossy_generate_neo .mossy-brief-row > .form,
+#mossy_generate_neo .mossy-image-row {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+}
+
+#mossy_generate_neo .mossy-image-row > .block:has(#mossy_image),
+#mossy_generate_neo .mossy-image-row > .form:has(#mossy_image),
+#mossy_generate_neo #mossy_image {
+    flex: 0 0 240px !important;
+    width: 240px !important;
+    min-width: 240px !important;
+    max-width: 240px !important;
+}
+
+#mossy_generate_neo .mossy-image-row > #mossy_paste,
+#mossy_generate_neo .mossy-image-row > .block:has(#mossy_paste),
+#mossy_generate_neo .mossy-image-row > .form:has(#mossy_paste) {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    min-width: 0 !important;
+}
+
+#mossy_generate_neo .mossy-brief-row > .form:has(#mossy_brief),
 #mossy_generate_neo .mossy-brief-row > .block:has(#mossy_brief) {
     flex: 1 1 auto !important;
     min-width: 0 !important;
@@ -67,24 +90,31 @@
     max-width: none !important;
 }
 
-#mossy_generate_neo .mossy-actions > .form:has(#mossy_temperature) {
+#mossy_generate_neo .mossy-actions > .form:has(#mossy_temperature),
+#mossy_generate_neo .mossy-actions > .form:has(#mossy_context) {
     flex: 0 0 auto !important;
     width: max-content !important;
+}
+
+#mossy_generate_neo .mossy-actions > .form > :has(.mossy-checks) {
+    flex: 1 0 100% !important;
+    width: 100% !important;
+    max-width: 100% !important;
 }
 
 #mossy_generate_neo .mossy-checks,
 #mossy_generate_neo .mossy-checks > .form {
     display: flex !important;
-    flex-direction: column !important;
-    align-items: flex-start !important;
-    flex-wrap: nowrap !important;
-    flex: 0 0 auto !important;
-    width: max-content !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    flex-wrap: wrap !important;
+    flex: 1 0 100% !important;
+    width: 100% !important;
     min-width: 0 !important;
-    gap: 4px;
+    gap: 12px;
     background: transparent !important;
     border: none !important;
-    align-self: flex-end;
+    align-self: stretch;
 }
 
 #mossy_generate_neo .mossy-actions .block,
@@ -135,6 +165,7 @@
     color: var(--body-text-color) !important;
 }
 
+#mossy_show_image,
 #mossy_keep_alive,
 #mossy_log,
 #mossy_below {
@@ -152,6 +183,75 @@
     padding: 4px 8px;
 }
 
+#mossy_context {
+    flex: 0 0 110px;
+    width: 110px;
+    min-width: 90px;
+    max-width: 130px;
+}
+
+#mossy_generate_neo #mossy_context input {
+    background: var(--input-background-fill) !important;
+    border: 1px solid var(--input-border-color) !important;
+    border-radius: var(--input-radius, 8px) !important;
+}
+
+#mossy_generate_neo #mossy_prompt_body textarea {
+    height: 9rem !important;
+    min-height: 9rem !important;
+    max-height: 9rem !important;
+    resize: none !important;
+    overflow-y: auto !important;
+}
+
+#mossy_generate_neo .mossy-prompt-cards {
+    display: flex !important;
+    flex-flow: row wrap !important;
+    align-items: center;
+    align-content: flex-start;
+    max-height: 8rem;
+    overflow-y: auto;
+    gap: 4px !important;
+    padding: 4px;
+    background: var(--input-background-fill);
+    border: 1px solid var(--border-color-primary);
+    border-radius: var(--block-radius, 10px);
+}
+
+#mossy_generate_neo .mossy-prompt-cards .hidden,
+#mossy_generate_neo .mossy-prompt-cards .hide {
+    display: none !important;
+}
+
+#mossy_generate_neo .mossy-prompt-cards .mossy-card-row:not(.hidden):not(.hide) {
+    flex: 0 0 auto !important;
+    flex-wrap: nowrap !important;
+    align-items: center !important;
+    width: max-content !important;
+    max-width: 100%;
+    margin: 0 !important;
+    padding: 0 !important;
+    gap: 4px;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+
+#mossy_generate_neo .mossy-prompt-cards .mossy-card-row > .block:has(button.mossy-card),
+#mossy_generate_neo .mossy-prompt-cards .mossy-card-row > .form:has(button.mossy-card) {
+    flex: 0 0 auto !important;
+    align-self: center !important;
+    width: auto !important;
+    height: auto !important;
+    margin: 0 !important;
+}
+
+#mossy_generate_neo .mossy-prompt-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
 #mossy_generate_neo .mossy-search-row {
     flex-wrap: nowrap;
     align-items: center;
@@ -163,8 +263,62 @@
     min-width: 0 !important;
 }
 
+#mossy_generate_neo button.mossy-new {
+    background: var(--button-secondary-background-fill) !important;
+    border-color: var(--button-secondary-border-color) !important;
+    color: var(--button-secondary-text-color) !important;
+    box-shadow: none !important;
+}
+
+#mossy_generate_neo button.mossy-new:hover {
+    background: var(--button-secondary-background-fill-hover) !important;
+    border-color: var(--button-secondary-border-color-hover) !important;
+    color: var(--button-secondary-text-color-hover) !important;
+}
+
+#mossy_generate_neo button.mossy-save {
+    background: var(--button-primary-background-fill) !important;
+    border-color: var(--button-primary-border-color) !important;
+    color: var(--button-primary-text-color) !important;
+    box-shadow: none !important;
+}
+
+#mossy_generate_neo button.mossy-save:hover {
+    background: var(--button-primary-background-fill-hover) !important;
+    border-color: var(--button-primary-border-color-hover) !important;
+    color: var(--button-primary-text-color-hover) !important;
+}
+
+#mossy_generate_neo button.mossy-load {
+    background: var(--button-secondary-background-fill) !important;
+    border-color: var(--color-accent) !important;
+    color: var(--color-accent) !important;
+    box-shadow: none !important;
+}
+
+#mossy_generate_neo button.mossy-load:hover {
+    background: var(--color-accent-soft) !important;
+    border-color: var(--color-accent) !important;
+    color: var(--color-accent) !important;
+}
+
+#mossy_generate_neo button.mossy-delete {
+    background: transparent !important;
+    border-color: var(--error-border-color) !important;
+    color: var(--error-text-color) !important;
+    box-shadow: none !important;
+}
+
+#mossy_generate_neo button.mossy-delete:hover {
+    background: var(--error-background-fill) !important;
+    border-color: var(--error-border-color) !important;
+    color: var(--error-text-color) !important;
+}
+
 #mossy_generate_neo .mossy-search-row > button.mossy-fit,
-#mossy_generate_neo .mossy-page-row > button.mossy-fit {
+#mossy_generate_neo .mossy-page-row > button.mossy-fit,
+#mossy_generate_neo .mossy-prompt-row > button.mossy-fit,
+#mossy_generate_neo .mossy-image-row > button.mossy-fit {
     flex: 0 0 auto !important;
     width: auto !important;
     min-width: 0 !important;
@@ -221,4 +375,34 @@
     min-height: 2.4em;
     text-align: left;
     white-space: pre-line;
+}
+
+#mossy_generate_neo .mossy-prompt-cards button.mossy-card {
+    width: auto !important;
+    max-width: 11rem;
+    min-height: 0;
+    padding: 7px 10px;
+    background: var(--block-background-fill) !important;
+    color: var(--body-text-color) !important;
+    border: 1px solid var(--border-color-primary) !important;
+    border-radius: var(--radius-sm, 8px) !important;
+    box-shadow: none !important;
+    font-size: 0.85em;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#mossy_generate_neo .mossy-prompt-cards button.mossy-card:hover {
+    background: var(--button-secondary-background-fill-hover) !important;
+    border-color: var(--button-secondary-border-color-hover) !important;
+    color: var(--body-text-color) !important;
+}
+
+#mossy_generate_neo .mossy-prompt-cards button.mossy-card-on,
+#mossy_generate_neo .mossy-prompt-cards button.mossy-card-on:hover {
+    background: var(--color-accent-soft) !important;
+    border-color: var(--color-accent) !important;
+    color: var(--body-text-color) !important;
 }
